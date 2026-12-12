@@ -1,0 +1,5 @@
+docker-hf-backup/
+.git/
+__pycache__/
+*.pyc
+.venv/
