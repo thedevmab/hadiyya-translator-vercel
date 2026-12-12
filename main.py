@@ -1,7 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+import tempfile
 import threading
 from typing import Optional
+import urllib.request
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,7 +17,26 @@ from sacremoses import MosesDetokenizer, MosesPunctNormalizer
 import sentencepiece as spm
 
 MODEL_ID = "mabitechs/Hadiya_English_languageModel"
-MODEL_DIR = Path(__file__).resolve().parent / "model_onnx"
+TOKENIZER_DIR = Path(__file__).resolve().parent / "model_onnx"
+CACHE_DIR = Path(os.getenv("ONNX_CACHE_DIR", str(Path(tempfile.gettempdir()) / "hadiyya_onnx_fp16")))
+HF_BASE_URL = f"https://huggingface.co/{MODEL_ID}/resolve/main"
+
+MODEL_PARTS = {
+    "encoder_fp16.onnx": (
+        ["encoder_fp16.onnx.part0", "encoder_fp16.onnx.part1", "encoder_fp16.onnx.part2"],
+        104143694,
+    ),
+    "decoder_fp16.onnx": (
+        [
+            "decoder_fp16.onnx.part0",
+            "decoder_fp16.onnx.part1",
+            "decoder_fp16.onnx.part2",
+            "decoder_fp16.onnx.part3",
+        ],
+        182676279,
+    ),
+}
+
 EOS_TOKEN_ID = 0
 UNK_TOKEN_ID = 1
 PAD_TOKEN_ID = 64109
@@ -24,8 +47,39 @@ _lock = threading.Lock()
 _state = None
 
 
+def _ensure_file(filename: str) -> Path:
+    """Download and assemble a chunked ONNX file into CACHE_DIR once per container."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dest = CACHE_DIR / filename
+    parts, expected_size = MODEL_PARTS[filename]
+    if dest.exists() and dest.stat().st_size == expected_size:
+        return dest
+
+    tmp_path = CACHE_DIR / f".{filename}.part"
+    with open(tmp_path, "wb") as out:
+        for part_name in parts:
+            url = f"{HF_BASE_URL}/{part_name}"
+            req = urllib.request.Request(url, headers={"User-Agent": "hadiyya-translator-api/1.0"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+
+    actual_size = tmp_path.stat().st_size
+    if actual_size != expected_size:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Downloaded {filename} size mismatch: expected {expected_size}, got {actual_size}"
+        )
+
+    os.replace(tmp_path, dest)
+    return dest
+
+
 def _load_runtime():
-    """Load quantized ONNX encoder/decoder and SentencePiece/Moses tokenizer once."""
+    """Load FP16 ONNX encoder/decoder and SentencePiece/Moses tokenizer once."""
     global _state
     if _state is not None:
         return _state
@@ -34,12 +88,18 @@ def _load_runtime():
         if _state is not None:
             return _state
 
-        with open(MODEL_DIR / "vocab.json", encoding="utf-8") as f:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            enc_fut = pool.submit(_ensure_file, "encoder_fp16.onnx")
+            dec_fut = pool.submit(_ensure_file, "decoder_fp16.onnx")
+            enc_path = enc_fut.result()
+            dec_path = dec_fut.result()
+
+        with open(TOKENIZER_DIR / "vocab.json", encoding="utf-8") as f:
             vocab = json.load(f)
         id_to_tok = {int(v): k for k, v in vocab.items()}
 
         sp_src = spm.SentencePieceProcessor()
-        sp_src.Load(str(MODEL_DIR / "source.spm"))
+        sp_src.Load(str(TOKENIZER_DIR / "source.spm"))
 
         mpn = MosesPunctNormalizer(lang="en")
         mdetok = MosesDetokenizer(lang="mul")
@@ -47,12 +107,12 @@ def _load_runtime():
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         enc_sess = ort.InferenceSession(
-            str(MODEL_DIR / "encoder_q8.onnx"),
+            str(enc_path),
             opts,
             providers=["CPUExecutionProvider"],
         )
         dec_sess = ort.InferenceSession(
-            str(MODEL_DIR / "decoder_q8.onnx"),
+            str(dec_path),
             opts,
             providers=["CPUExecutionProvider"],
         )
@@ -72,7 +132,8 @@ def _load_runtime():
 def _log_softmax(logits: np.ndarray) -> np.ndarray:
     shifted = logits - np.max(logits, axis=-1, keepdims=True)
     exp_vals = np.exp(shifted)
-    return np.log(exp_vals / np.sum(exp_vals, axis=-1, keepdims=True))
+    probs = exp_vals / np.sum(exp_vals, axis=-1, keepdims=True)
+    return np.log(np.clip(probs, 1e-30, None))
 
 
 def _encode(text: str, state: dict) -> list[int]:
@@ -132,7 +193,9 @@ def translate_english_to_hadiyyisa(
                 "encoder_attention_mask": enc_m,
             },
         )[0]
-        next_lp = _log_softmax(logits[:, -1, :])
+        last_logits = logits[:, -1, :].copy()
+        last_logits[:, PAD_TOKEN_ID] = -1e9
+        next_lp = _log_softmax(last_logits)
 
         candidates = []
         for idx, (seq, score) in enumerate(beams):
@@ -241,7 +304,7 @@ def home():
 def health():
     return {
         "status": "ok",
-        "engine": "onnxruntime-int8",
+        "engine": "onnxruntime-fp16",
         "model": MODEL_ID,
     }
 
